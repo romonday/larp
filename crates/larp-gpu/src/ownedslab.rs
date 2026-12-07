@@ -181,6 +181,19 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
         .place(size, make)
 }
 
+/// `LARP_OWNED_SLAB=0` (or `off`/`false`/`no`): every such copy committed
+/// on its own, as before (rdna2-hybrid valve for A/B; read once).
+fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_OWNED_SLAB").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "owned copies: small ones placed in shared heaps (LARP_OWNED_SLAB)");
+        on
+    })
+}
+
 fn make() -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
