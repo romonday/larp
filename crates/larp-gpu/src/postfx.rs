@@ -100,6 +100,16 @@ struct Settings {
     /// `LARP_VIBRANCE_BALANCE=r,g,b`: vibrance's weight per channel, 0 to 4
     /// each.
     balance: [f32; 3],
+    /// `LARP_TONEMAP=1`: grade the picture here, before the interface is drawn.
+    tonemap: bool,
+    /// `LARP_TONEMAP_EXPOSURE`, `_CONTRAST`, `_SATURATION`: the grade.
+    exposure: f32,
+    contrast: f32,
+    saturation: f32,
+    /// `LARP_TONEMAP_SHOULDER`: where the soft rolloff starts, as a fraction of white.
+    shoulder: f32,
+    /// `LARP_TONEMAP_BLACK`: floor the darkest pixels are lifted to, 0 to 1.
+    black: f32,
 }
 
 const DEFAULT: Settings = Settings {
@@ -107,12 +117,18 @@ const DEFAULT: Settings = Settings {
     clamp: 0.035,
     vibrance: 0.0,
     balance: [1.0; 3],
+    tonemap: false,
+    exposure: 1.0,
+    contrast: 1.0,
+    saturation: 1.0,
+    shoulder: 0.8,
+    black: 0.0,
 };
 
 impl Settings {
     /// Whether the pass runs at all.
     fn on(&self) -> bool {
-        self.sharpen > 0.0 || self.vibrance != 0.0
+        self.sharpen > 0.0 || self.vibrance != 0.0 || self.tonemap
     }
 }
 
@@ -166,6 +182,12 @@ fn parse(var: impl Fn(&str) -> Option<String>) -> Settings {
         clamp: get("LARP_LUMASHARPEN_CLAMP", 0.001..=1.0, DEFAULT.clamp),
         vibrance: get("LARP_VIBRANCE", -1.0..=1.0, DEFAULT.vibrance),
         balance,
+        tonemap: var("LARP_TONEMAP").is_some_and(|t| t.trim() == "1"),
+        exposure: get("LARP_TONEMAP_EXPOSURE", 0.1..=4.0, DEFAULT.exposure),
+        contrast: get("LARP_TONEMAP_CONTRAST", 0.5..=2.0, DEFAULT.contrast),
+        saturation: get("LARP_TONEMAP_SATURATION", 0.0..=2.0, DEFAULT.saturation),
+        shoulder: get("LARP_TONEMAP_SHOULDER", 0.2..=1.0, DEFAULT.shoulder),
+        black: get("LARP_TONEMAP_BLACK", 0.0..=1.0, DEFAULT.black),
     }
 }
 
@@ -179,7 +201,7 @@ fn settings() -> &'static Settings {
                 clamp = s.clamp,
                 vibrance = s.vibrance,
                 balance = ?s.balance,
-                "picture pass after the title's composite: luma sharpening, then vibrance"
+                "picture pass after the title's composite: luma sharpening, vibrance, then the grade (LARP_TONEMAP)"
             );
         }
         s
@@ -200,6 +222,14 @@ cbuffer Constants : register(b0) {
     float3 balance;
     float pad2;
     int2 last;
+    // The grade (LARP_TONEMAP), on the picture before the interface is drawn: exposure,
+    // contrast, saturation and a soft shoulder just under white.
+    float tm_on;
+    float tm_exposure;
+    float tm_contrast;
+    float tm_saturation;
+    float tm_shoulder;
+    float tm_black;
 };
 Texture2D<float4> picture : register(t0);
 
@@ -231,13 +261,26 @@ float4 ps(float4 position : SV_Position) : SV_Target {
         float saturation = max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b));
         rgb = luma + (rgb - luma) * (1.0 + vibrance * balance * (1.0 - saturate(saturation)));
     }
-    return float4(max(rgb, 0.0), colour.a);
+    if (tm_on > 0.5) {
+        rgb *= tm_exposure;
+        rgb = pow(max(rgb, 0.0), tm_contrast);
+        float l = dot(rgb, LUMA);
+        rgb = lerp(float3(l, l, l), rgb, tm_saturation);
+        // Soft shoulder from tm_shoulder to white, so highlights roll off instead of clipping.
+        float3 over = max(rgb - tm_shoulder, 0.0);
+        float room = max(1.0 - tm_shoulder, 1e-3);
+        float3 above = step(tm_shoulder, rgb);
+        rgb = lerp(rgb, tm_shoulder + over / (1.0 + over / room), above);
+        rgb = max(rgb, tm_black);
+    }
+    return float4(clamp(rgb, 0.0, 1.0), colour.a);
 }
 "#;
 
 /// The shader's constants: strength, clamp, vibrance, (pad), balance,
-/// (pad), the last pixel.
-const CONSTANTS: u32 = 10;
+/// (pad), the last pixel, then the grade: on, exposure, contrast,
+/// saturation, shoulder, black.
+const CONSTANTS: u32 = 16;
 
 fn constants(s: &Settings, width: u32, height: u32) -> [u32; CONSTANTS as usize] {
     let f = f32::to_bits;
@@ -252,6 +295,12 @@ fn constants(s: &Settings, width: u32, height: u32) -> [u32; CONSTANTS as usize]
         0,
         width.saturating_sub(1),
         height.saturating_sub(1),
+        f(if s.tonemap { 1.0 } else { 0.0 }),
+        f(s.exposure),
+        f(s.contrast),
+        f(s.saturation),
+        f(s.shoulder),
+        f(s.black),
     ]
 }
 
