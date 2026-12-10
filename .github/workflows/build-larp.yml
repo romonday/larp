@@ -36,7 +36,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: larp-exe-${{ github.sha }}
-          path: target/release/larp.exe
+          # The PDB too: release builds keep line tables, so a stall's stack dump (raw addresses)
+          # can be resolved to functions offline. Without it the dump names nothing.
+          path: |
+            target/release/larp.exe
+            target/release/larp.pdb
           retention-days: 14
           if-no-files-found: error
 
@@ -66,6 +70,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: larp-exe-diag-${{ github.sha }}
-          path: target/release/larp.exe
+          path: |
+            target/release/larp.exe
+            target/release/larp.pdb
           retention-days: 14
           if-no-files-found: error
