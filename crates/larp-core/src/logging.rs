@@ -52,13 +52,14 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
     LevelFilter::INFO
 };
 
-/// The filter without `LARP_LOG`: info, and in a diagnostics build the
-/// debug lines of the layer's own crates (every target starting `larp`).
-const DEFAULT: &str = if cfg!(feature = "diagnostics") {
-    "info,larp=debug"
-} else {
-    "info"
-};
+/// The filter without `LARP_LOG`: info.
+///
+/// A diagnostics build used to default to `info,larp=debug`. That is 415 MB in 25 minutes and
+/// slows the run enough to hide the races it exists to catch: a GPU hang that reproduces in the
+/// release build in 8-13 minutes did not reproduce twice at that verbosity. The recorded
+/// operation names in a device removal's breadcrumbs are compiled in either way (`note_op` under
+/// the `diagnostics` feature), so quiet costs nothing that matters.
+const DEFAULT: &str = "info";
 
 pub fn init() {
     let filter = std::env::var("LARP_LOG")
