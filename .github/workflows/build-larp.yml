@@ -1,0 +1,41 @@
+name: Build larp.exe
+
+# Builds bin\larp.exe from this fork and uploads it as an artifact, so a port
+# can be tested without a local Rust/MSVC toolchain.
+#
+# Free to run on a public fork: windows-latest already carries MSVC, the
+# Windows SDK and dxc.exe, and rust-toolchain.toml pins the Rust version
+# (1.98.1) so rustup installs exactly that.
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: cargo build --release -p larp
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (rust-toolchain.toml pins the version)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release -p larp
+
+      - name: Upload larp.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-exe-${{ github.sha }}
+          path: target/release/larp.exe
+          retention-days: 14
+          if-no-files-found: error
