@@ -123,6 +123,11 @@ fn sliced(event: HANDLE, what: &str, started: Instant) -> Ended {
         {
             // Who waits for whom, and every thread's stack, before the end.
             crate::stall::say(&format!("card wait: {what} at its bound ({} s, LARP_CARD_WAIT_BOUND_S)", started.elapsed().as_secs()));
+            // The same dump a device removal gives, one question earlier: the trail of what the layer
+            // did to the host's objects lately, and the flights still in the line with their lists'
+            // pipelines. A wait that never ends is how the mod-shop hang presents, and without this the
+            // failure text names only the counts.
+            super::log_removal_context();
             super::fail(format_args!(
                 "card wait: {what} not ended after {} s (LARP_CARD_WAIT_BOUND_S); host submissions started {}, finished {}",
                 started.elapsed().as_secs(),
