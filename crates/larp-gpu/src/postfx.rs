@@ -201,6 +201,12 @@ fn settings() -> &'static Settings {
                 clamp = s.clamp,
                 vibrance = s.vibrance,
                 balance = ?s.balance,
+                tonemap = s.tonemap,
+                tonemap_exposure = s.exposure,
+                tonemap_contrast = s.contrast,
+                tonemap_saturation = s.saturation,
+                tonemap_shoulder = s.shoulder,
+                tonemap_black = s.black,
                 "picture pass after the title's composite: luma sharpening, vibrance, then the grade (LARP_TONEMAP)"
             );
         }
@@ -606,6 +612,18 @@ pub(crate) fn record(
             v.Format
         }
     });
+    {
+        use std::sync::atomic::AtomicBool;
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                resource_format = desc.Format.0,
+                view_format = view.map_or(0, |v| v.Format.0),
+                working_format = format.0,
+                "picture pass: the formats it reads and draws with"
+            );
+        }
+    }
     let first = view.is_none_or(|v| {
         v.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D
             // SAFETY: the union's member for a 2D view, read where it is one.
