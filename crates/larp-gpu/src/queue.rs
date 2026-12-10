@@ -390,6 +390,20 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
+    // `LARP_EXEC_BATCH`: a call with nothing to cut, on a queue that holds nothing, joins the
+    // batch instead of being sent on its own (bandaid: executes 5 to 8 of a traced frame were
+    // each called the moment the one before returned, and held the title's present).
+    if first == lists.len() && crate::host::late() && crate::batch::on() {
+        let to = crate::queues::for_kind(queue(this).kind);
+        let (taken, order) = crate::list::detach(&lists[..first]);
+        if crate::batch::join(taken, order, to) {
+            crate::dlssfg::submitted(lists);
+            release_held(false, Releaser::Queue);
+            return;
+        }
+    }
+    // Anything that is not batched goes after what is: one queue's lists stay in their order.
+    crate::batch::flush(crate::batch::F_EXECUTE);
     if first > 0 && crate::host::late() {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
@@ -1046,6 +1060,9 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
+    // `LARP_EXEC_BATCH`: a batched execute's lists go before this signal, so the fence it sets
+    // cannot land before work the title expects behind it.
+    crate::batch::flush(crate::batch::F_SIGNAL);
     crate::framewaits::signalled(fence as usize, value);
     crate::host::sendprep::title_signal(this as usize);
     // A queue that waits signals after what it holds.
@@ -1073,6 +1090,8 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    // `LARP_EXEC_BATCH`: what is batched goes before a wait the title places after it.
+    crate::batch::flush(crate::batch::F_WAIT);
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -1261,6 +1280,8 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    // `LARP_EXEC_BATCH`: a frame's batched executes go before its present.
+    crate::batch::flush(crate::batch::F_PRESENT);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
