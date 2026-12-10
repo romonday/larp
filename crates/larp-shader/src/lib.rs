@@ -58,6 +58,9 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/bitcode/uniform.rs"),
         include_str!("emit/by_hash.rs"),
+    // The by-hash instruction tables: a change here changes translated programs, so it must
+    // change the cache key too (the RDNA waterfall fix in `code.rs` is exactly that).
+    include_str!("emit/by_hash/code.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
         include_str!("emit/halves.rs"),
