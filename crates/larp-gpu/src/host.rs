@@ -1557,20 +1557,51 @@ pub(crate) fn log_removal_context() {
             return;
         }
     };
-    let flights = flights_of(&line);
-    if !flights.is_empty() {
-        say_flights(&flights, "in the line at the removal", 0, true);
-        // What each of those lists noted last: `note_program` and `note_op` keep their text in the
-        // list's notes (markers, with LARP_D3D12_DRED on), so a release build can name the work in
-        // flight without the diagnostics feature. A card-wait stall is the one failure that used to
-        // report only counts, which is why the mod-shop hang went unnamed for so long.
-        let runs: Vec<&HostList> = flights
-            .iter()
-            .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
-            .collect();
-        let notes = last_notes(&runs);
-        if !notes.is_empty() {
-            tracing::error!("in the line at the removal, what each list noted last{notes}");
+    {
+        // Say what the line holds in every state, not only the settled flights: a stall with an
+        // empty line of flights and 47 submissions outstanding names nothing (2026-12-11).
+        let (runs, writes, signals) = line.line.iter().fold((0, 0, 0), |(r, w, s), item| match item {
+            Late::Run(_) => (r + 1, w, s),
+            Late::Write(..) => (r, w + 1, s),
+            Late::Signal(..) => (r, w, s + 1),
+        });
+        tracing::error!(
+            "in the line at the removal: {} entries: {} flights, {} writes, {} signals; settling {}, landed {}",
+            line.line.len(),
+            runs,
+            writes,
+            signals,
+            line.settling,
+            line.landed.len()
+        );
+        for item in &line.line {
+            if let Late::Run(f) = item {
+                tracing::error!(
+                    "in the line at the removal, submission {} ({} queue, fence {}): {} lists, oldest first",
+                    f.number,
+                    crate::queues::name(f.queue),
+                    f.fence,
+                    f.order.len()
+                );
+                for &n in &f.order {
+                    let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
+                    let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
+                    match notes.last() {
+                        Some((what, _)) => {
+                            tracing::error!(
+                                "in the line at the removal, submission {}, list {n}: {} commands noted, last: {}",
+                                f.number,
+                                notes.len(),
+                                what.chars().take(300).collect::<String>()
+                            );
+                        }
+                        None => tracing::error!(
+                            "in the line at the removal, submission {}, list {n}: no commands noted",
+                            f.number
+                        ),
+                    }
+                }
+            }
         }
     }
 }
