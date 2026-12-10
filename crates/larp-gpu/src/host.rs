@@ -3302,6 +3302,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             vram_mb,
                             "host device: selected high-performance adapter"
                         );
+                        background_work_off(&dev);
                         return Ok(dev);
                     }
                     Err(e) => {
@@ -3334,7 +3335,36 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
+    background_work_off(&device);
     Ok(device)
+}
+
+/// `LARP_D3D12_BACKGROUND=0`: the runtime's own background shader work (the "D3D Background Thread"
+/// bursts that recompile shaders for minutes after pipelines were made or loaded) is switched off
+/// for this run. Off unless asked: the runtime's background work is what keeps a later first use of
+/// a pipeline from compiling then. Ported from dsvk/bandaid (`LARP_D3D12_BACKGROUND`, after Darner's
+/// `DARNER_D3D12_BACKGROUND`), where it is on by default.
+fn background_work_off(device: &ID3D12Device) {
+    if !std::env::var_os("LARP_D3D12_BACKGROUND").is_some_and(|v| v == "0") {
+        return;
+    }
+    let Ok(device6) = device.cast::<ID3D12Device6>() else {
+        tracing::warn!("the host device is not ID3D12Device6; its background work is left on (LARP_D3D12_BACKGROUND=0)");
+        return;
+    };
+    // SAFETY: live device; the runtime's own call, with no event and no timing asked for.
+    let set = unsafe {
+        device6.SetBackgroundProcessingMode(
+            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+            D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+            None,
+            None,
+        )
+    };
+    tracing::info!(
+        ok = set.is_ok(),
+        "the host's background shader work is switched off (LARP_D3D12_BACKGROUND=0)"
+    );
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced
