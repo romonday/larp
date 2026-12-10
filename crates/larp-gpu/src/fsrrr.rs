@@ -1,4 +1,4 @@
-//! AMD FSR Ray Regeneration (the FidelityFX denoiser, `amd_fidelityfx_denoiser_dx12.dll`, RX 9000
+﻿//! AMD FSR Ray Regeneration (the FidelityFX denoiser, `amd_fidelityfx_denoiser_dx12.dll`, RX 9000
 //! cards) on the title's stochastic reflections, in place of the title's own spatial filter.
 //! Opt-in: `LARP_FSR_RR=1`.
 //!
@@ -616,7 +616,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 "#;
 
 const COMPOSE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=3))"
+#define RS "RootConstants(num32BitConstants=10, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=3))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -626,6 +626,10 @@ cbuffer Constants : register(b0) {
     uint mode;
     float sharpen;
     uint upscale;
+    // The radiance below which the denoiser's result is not used: in shadow its history lasts
+    // longer and the surface term it was given differs from the title's, which trails.
+    float dark_lo;
+    float dark_hi;
 };
 
 // Catmull-Rom weight at `t` texels.
@@ -728,7 +732,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         radiance = clamp(radiance + sharpen * (radiance - wide_sum / wide_weight), low_wide, high_wide);
     }
     float3 title = output[id.xy];
-    output[id.xy] = lerp(title, radiance, w * saturate(near_weight / max(surface_weight, near_weight)));
+    // Shadowed reflections: the denoiser holds its history longer there and the specular surface term
+    // it was given is not the title's, so anything moving across them trails. Below `dark_lo` the
+    // title's own filter is kept, from `dark_hi` up ours is used (`LARP_FSR_RR_DARK`).
+    float dark = dark_hi > dark_lo
+        ? smoothstep(dark_lo, dark_hi, dot(title, float3(0.2126, 0.7152, 0.0722)))
+        : 1.0;
+    output[id.xy] = lerp(title, radiance, w * saturate(near_weight / max(surface_weight, near_weight)) * dark);
 }
 "#;
 
@@ -1104,6 +1114,31 @@ const KEYS: [(u64, &str, &str); 6] = [
 
 /// The roughness the denoiser is given, as a part of the title's (`LARP_FSR_RR_ROUGH_SCALE`,
 /// 0.1 to 1; `LARP_FSR_RR_SHARP=1` without it: 0.75).
+/// The reflection radiance below which the denoiser's result is not used (`LARP_FSR_RR_DARK`,
+/// `lo,hi` in the title's radiance; default `0.01,0.10`). Shadowed reflections keep the title's
+/// own filter there, where its history outlasts a moving occluder.
+fn dark() -> (f32, f32) {
+    static D: OnceLock<(f32, f32)> = OnceLock::new();
+    *D.get_or_init(|| {
+        let text = std::env::var("LARP_FSR_RR_DARK").ok();
+        let mut out = (0.01_f32, 0.10_f32);
+        if let Some(text) = text.as_deref() {
+            let parts: Vec<f32> = text
+                .split(',')
+                .filter_map(|p| p.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .collect();
+            if parts.len() == 2 && parts[1] > parts[0] {
+                out = (parts[0], parts[1]);
+            } else {
+                tracing::warn!("LARP_FSR_RR_DARK={text}: takes lo,hi with hi > lo; 0.01,0.10 is used");
+            }
+        }
+        tracing::info!(dark_lo = out.0, dark_hi = out.1, "FSR Ray Regeneration: shadowed reflections keep the title filter");
+        out
+    })
+}
+
 fn rough_scale() -> f32 {
     static SCALE: OnceLock<f32> = OnceLock::new();
     *SCALE.get_or_init(|| {
@@ -1427,13 +1462,14 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     // The composite into the title's result.
     let split = if flag("LARP_FSR_RR_SPLIT").unwrap_or(false) { size[0] } else { 0 };
     let (upscale, sharpen) = upscale();
-    let compose: [u32; 8] = [size[0] * 2, size[1] * 2, bits(cut[0]), bits(cut[1]), split, view_mode(), bits(sharpen), upscale];
+    let (dark_lo, dark_hi) = dark();
+    let compose: [u32; 10] = [size[0] * 2, size[1] * 2, bits(cut[0]), bits(cut[1]), split, view_mode(), bits(sharpen), upscale, bits(dark_lo), bits(dark_hi)];
     // SAFETY: as the guide pass; the denoiser left the list with heaps of its own.
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
         list.list.SetComputeRootSignature(&passes.1.root);
         list.list.SetPipelineState(&passes.1.pso);
-        list.list.SetComputeRoot32BitConstants(0, 8, compose.as_ptr().cast(), 0);
+        list.list.SetComputeRoot32BitConstants(0, 10, compose.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, gpu_at(13));
         list.list.Dispatch((size[0] * 2).div_ceil(8), (size[1] * 2).div_ceil(8), 1);
     }
