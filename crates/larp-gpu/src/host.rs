@@ -1560,6 +1560,18 @@ pub(crate) fn log_removal_context() {
     let flights = flights_of(&line);
     if !flights.is_empty() {
         say_flights(&flights, "in the line at the removal", 0, true);
+        // What each of those lists noted last: `note_program` and `note_op` keep their text in the
+        // list's notes (markers, with LARP_D3D12_DRED on), so a release build can name the work in
+        // flight without the diagnostics feature. A card-wait stall is the one failure that used to
+        // report only counts, which is why the mod-shop hang went unnamed for so long.
+        let runs: Vec<&HostList> = flights
+            .iter()
+            .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
+            .collect();
+        let notes = last_notes(&runs);
+        if !notes.is_empty() {
+            tracing::error!("in the line at the removal, what each list noted last{notes}");
+        }
     }
 }
 
