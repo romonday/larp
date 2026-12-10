@@ -39,3 +39,33 @@ jobs:
           path: target/release/larp.exe
           retention-days: 14
           if-no-files-found: error
+
+  # Same binary, `cargo build --features diagnostics`: it names the operations it records, so a
+  # device removal says which draw was in flight instead of "breadcrumbs (None)". Slower and
+  # louder — for reproducing a hang, not for playing.
+  diagnostics:
+    name: cargo build --release -p larp --features diagnostics
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (rust-toolchain.toml pins the version)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: diagnostics
+
+      - name: Build
+        run: cargo build --release -p larp --features diagnostics
+
+      - name: Upload larp.exe (diagnostics)
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-exe-diag-${{ github.sha }}
+          path: target/release/larp.exe
+          retention-days: 14
+          if-no-files-found: error
