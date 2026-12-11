@@ -47,7 +47,11 @@ jobs:
   # Same binary, `cargo build --features diagnostics`: it names the operations it records, so a
   # device removal says which draw was in flight instead of "breadcrumbs (None)". Slower and
   # louder — for reproducing a hang, not for playing.
+  # Available on demand only (Actions > this run > Run workflow): every push building it too
+  # doubled the wait for an artifact we rarely needed, now that the release build names the flights
+  # a stall holds and ships the PDB that resolves its stacks.
   diagnostics:
+    if: github.event_name == 'workflow_dispatch'
     name: cargo build --release -p larp --features diagnostics
     runs-on: windows-latest
     env:
