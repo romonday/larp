@@ -907,6 +907,14 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
 /// intra-wave ordering and are left alone; non-AMD output is unchanged. `LARP_WAVE32=0` turns it
 /// off; part of the translation, so the shader cache keys it (`crate::SWITCHES`). From larpcity
 /// #5508.
+/// How many programs have declared `WaveSize(32)` by that path so far: a run says whether the
+/// path is taken at all (`larp-gpu` logs it once).
+static WAVE32_DECLARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`WAVE32_DECLARED`].
+pub fn wave32_declared() -> u64 {
+    WAVE32_DECLARED.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub(super) fn amd_wave32_cs_for(is_amd: bool, lds_dwords: u32, wave64: bool) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| {
@@ -3599,6 +3607,7 @@ impl<'a> Lower<'a> {
                 s.wave_size = Some(w);
             } else if amd_wave32_cs_for(host_is_amd(), s.lds_dwords, x.native.wave64) {
                 s.wave_size = Some(32);
+                WAVE32_DECLARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         let mut no_barrier = HashSet::new();

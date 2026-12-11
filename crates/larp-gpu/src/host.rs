@@ -15780,6 +15780,19 @@ impl Meter {
                 tracing::info!("{line}");
             }
             crate::reflex::line();
+            // Once, when the first lane-independent compute program has declared `WaveSize(32)`
+            // (larpcity #5508): a build whose programs all use LDS would never take that path, and
+            // a run would say nothing either way.
+            let wave32 = larp_shader::emit::wave32_declared();
+            if wave32 > 0 {
+                static WAVE32_SAID: std::sync::Once = std::sync::Once::new();
+                WAVE32_SAID.call_once(|| {
+                    tracing::info!(
+                        programs = wave32,
+                        "shader translation: lane-independent compute programs declare WaveSize(32) (LARP_WAVE32)"
+                    )
+                });
+            }
             crate::cardzones::report();
             crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
             crate::shadow::memory_line();

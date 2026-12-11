@@ -49,6 +49,12 @@ pub fn run(cfg: larp_core::Config, jobs: Option<usize>, scan: Vec<PathBuf>) -> R
             stats.skipped,
             began.elapsed().as_secs_f64(),
         );
+        // Whether any lane-independent compute program declared `WaveSize(32)` (larpcity #5508): a
+        // build whose programs all use LDS declares none, and a run would say nothing either way.
+        println!(
+            "wave32         {} programs declared WaveSize(32) (LARP_WAVE32; 0 = none did)",
+            larp_shader::emit::wave32_declared()
+        );
     }
 
     let report = larp_hle::modules::d3d12x::prewarm_catalog(jobs).map_err(anyhow::Error::msg)?;
