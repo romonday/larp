@@ -74,6 +74,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_OPT",
     "LARP_TILE_ALLOC_PATCH",
     "LARP_UNIFORM_LOADS",
+    "LARP_WAVE32",
 ];
 
 #[cfg(test)]

@@ -901,9 +901,22 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
     false
 }
 
+/// A compute shader on an AMD host that is lane-independent (allocates no LDS, or was compiled for
+/// console wave32) declares `WaveSize(32)`: `amdxc64` otherwise defaults it to wave64, which costs
+/// VGPR occupancy and doubles branch divergence. LDS-using wave64 programs keep their implicit
+/// intra-wave ordering and are left alone; non-AMD output is unchanged. `LARP_WAVE32=0` turns it
+/// off; part of the translation, so the shader cache keys it (`crate::SWITCHES`). From larpcity
+/// #5508.
+pub(super) fn amd_wave32_cs_for(is_amd: bool, lds_dwords: u32, wave64: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        !std::env::var("LARP_WAVE32").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+    });
+    is_amd && on && (lds_dwords == 0 || !wave64)
+}
+
 /// Returns the wave size annotation to emit on DXIL for a compute shader.
-fn emitted_wave_size(
-    console_lanes: bool,
+fn emitted_wave_size(    console_lanes: bool,
     one_wave: bool,
     lds_dwords: u32,
     host_wave32: bool,
@@ -3584,6 +3597,8 @@ impl<'a> Lower<'a> {
             }
             if let Some(w) = emitted_wave_size(console_lanes, one_wave, s.lds_dwords, host_uses_wave32(), wave, group) {
                 s.wave_size = Some(w);
+            } else if amd_wave32_cs_for(host_is_amd(), s.lds_dwords, x.native.wave64) {
+                s.wave_size = Some(32);
             }
         }
         let mut no_barrier = HashSet::new();
@@ -19871,5 +19886,20 @@ mod rdna_float_tests {
     fn a_median_of_unknowns_is_spelled_out() {
         let body = vop3(0x157, 4, V4, V4, ONE).to_vec();
         assert_eq!(translate(Some(rdna::MED3), &body), translate(Some(0), &body));
+    }
+}
+
+#[cfg(test)]
+mod amd_wave32_tests {
+    use super::amd_wave32_cs_for;
+
+    /// The AMD wave32 declaration must apply only where it cannot change LDS ordering: no LDS at
+    /// all, or a program already compiled for console wave32. A wave64 LDS program keeps 64.
+    #[test]
+    fn only_lane_independent_compute_takes_wave32() {
+        assert!(amd_wave32_cs_for(true, 0, true), "no LDS: lane independent");
+        assert!(amd_wave32_cs_for(true, 4, false), "console wave32: not a 64-lane LDS program");
+        assert!(!amd_wave32_cs_for(true, 4, true), "a wave64 LDS program must keep its wave");
+        assert!(!amd_wave32_cs_for(false, 0, true), "NVIDIA output must not change");
     }
 }
