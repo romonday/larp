@@ -463,6 +463,12 @@ fn budget_from(from: u8) -> &'static str {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). A chosen target at or above
 /// the title's own budget leaves the title's budget untouched.
+/// The pool budget `LARP_STREAM_RAISE_MB` asks for: the title's own plus `raise`, never above what
+/// the card's budget ([`process`]) allows when that is above the title's own.
+fn raised_budget(own: u64, raise: u64, process: u64) -> u64 {
+    let wanted = own.saturating_add(raise);
+    if process > own { wanted.min(process) } else { wanted }
+}
 fn lower_budget() {
     let mut budget = match MODE.load(Relaxed) {
         MODE_TITLE => StreamBudget::Title,
@@ -481,6 +487,47 @@ fn lower_budget() {
         let floor = auto::floor(own & !0xFFFF);
         if floor < own & !0xFFFF {
             budget = StreamBudget::Bytes(floor);
+        }
+    }
+    // `LARP_STREAM_RAISE_MB=<mb>`: the pool *above* the title's own, for a card with more memory than
+    // the console the constant was sized for. A first encounter then streams less, which is what a
+    // 40-50 ms frame at the world's edge cost (2026-12-11). Clamped to the card's own budget, so the
+    // pool cannot promise more than the card has; the category budgets scale with it.
+    if let Some(mb) = std::env::var("LARP_STREAM_RAISE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb > 0) {
+        if own > 0 {
+            let raise_mb = mb;
+            let wanted = own + (mb << 20);
+            let raised = raised_budget(own, mb << 20, process);
+            let mut categories = [[0u64; 2]; CATEGORIES];
+            for (i, c) in categories.iter_mut().enumerate() {
+                let at = (t.categories + i * 8) as *mut u64;
+                // SAFETY: the title's ten budgets in its mapped image, as in the lowering below.
+                unsafe {
+                    c[0] = at.read_volatile();
+                    c[1] = c[0] * raised / own;
+                    if c[1] != c[0] {
+                        at.write_volatile(c[1]);
+                    }
+                }
+            }
+            // SAFETY: the title's pool budget, as in the lowering below.
+            unsafe { (t.budget as *mut u64).write_volatile(raised) };
+            OWN.store(own, Relaxed);
+            LOWERED.store(raised, Relaxed);
+            BUDGET_FROM.store(BUDGET_ASKED, Relaxed);
+            for (i, c) in categories.iter().enumerate() {
+                CATEGORY_OWN[i].store(c[0], Relaxed);
+            }
+            let cats_mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+            tracing::warn!(
+                "streamed memory: the title's pool budget raised from {} MB to {} MB (LARP_STREAM_RAISE_MB={}), its category budgets from {} MB to {} MB",
+                own >> 20,
+                raised >> 20,
+                mb,
+                cats_mb(0),
+                cats_mb(1)
+            );
+            return;
         }
     }
     let (asked, from, source, floored) = match plan_budget_lowering(budget, own, process, physical) {
@@ -3214,5 +3261,22 @@ mod tests {
     fn unarm_lend_after(f: impl FnOnce()) -> bool {
         f();
         unarm_lend()
+    }
+}
+
+#[cfg(test)]
+mod raised_budget_tests {
+    use super::raised_budget;
+
+    const MB: u64 = 1 << 20;
+
+    /// The raise goes above the title's own, is clamped to the card's budget, and does not move
+    /// where the card's budget is unknown or below the title's own.
+    #[test]
+    fn the_raise_is_bounded_by_the_card() {
+        assert_eq!(raised_budget(6236 * MB, 1024 * MB, 13640 * MB), 7260 * MB);
+        assert_eq!(raised_budget(6236 * MB, 8192 * MB, 13640 * MB), 13640 * MB, "never above the card's budget");
+        assert_eq!(raised_budget(6236 * MB, 1024 * MB, 0), 7260 * MB, "an unknown card budget does not clamp");
+        assert_eq!(raised_budget(6236 * MB, 1024 * MB, 4096 * MB), 7260 * MB, "a card under the title's own does not clamp");
     }
 }
