@@ -60,6 +60,8 @@ fn bound() -> Option<Duration> {
 static OVER: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static LONGEST_US: AtomicU64 = AtomicU64::new(0);
 static LINE_MS: AtomicU64 = AtomicU64::new(0);
+/// `LARP_CARD_WAIT_REPORT_MS`: a wait this long is said by its label (1000 without it).
+static REPORT_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 /// Waits timed, and the longest (us), over the whole run.
 static WAITS: AtomicU64 = AtomicU64::new(0);
 static LONGEST_RUN_US: AtomicU64 = AtomicU64::new(0);
@@ -143,6 +145,15 @@ fn count(what: &str, took: Duration) {
     let us = took.as_micros().min(u128::from(u64::MAX)) as u64;
     WAITS.fetch_add(1, Relaxed);
     LONGEST_RUN_US.fetch_max(us, Relaxed);
+    // `LARP_CARD_WAIT_REPORT_MS`: say a wait this long by its label. A hitch of 40 ms is made of
+    // waits nothing said (the 1 s line below never fired), and which of the synchronous ones it was
+    // could not be told from the counters: 13-42 ms of card wait in an aim frame, unnamed.
+    let report = *REPORT_MS.get_or_init(|| {
+        std::env::var("LARP_CARD_WAIT_REPORT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1000)
+    });
+    if us >= report.saturating_mul(1000) {
+        tracing::warn!(what, ms = us / 1000, "card wait: over the report threshold");
+    }
     if us > 100_000 {
         OVER[0].fetch_add(1, Relaxed);
         if us > 1_000_000 {
