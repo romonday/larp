@@ -22,6 +22,9 @@ pub fn run(
     // 32-bit graphics heap (`LARP_LOW_WINDOW_MB`).
     if execute {
         larp_hle::modules::xmem::reserve_low_window();
+        // Before the title makes its heaps: how the process is to be paged (LARP_MEM_PRIORITY,
+        // LARP_WS_MIN_MB), for a commit far past RAM.
+        crate::paging::apply();
     }
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();

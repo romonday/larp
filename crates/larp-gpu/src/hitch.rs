@@ -53,9 +53,18 @@ pub(crate) enum K {
     WaitReadingUs,
     WaitChangeUs,
     GuardHandlerUs,
+    /// The `WaitCardUs` share of the thread that begins frames: the relay's waits are the GPU being
+    /// busy, which stretches no frame, and summed with these they hid the stall a frame records
+    /// (2026-12-11: 14,332 waits, all "the relay", and none of them the aim's hitch).
+    WaitCardFrameUs,
+    /// The CPU the presenting thread itself spent in the frame (`GetThreadTimes`), not time it
+    /// waited: a long frame whose thread used 40 ms of CPU was working; one that used 3 ms was
+    /// waiting on something (2026-12-11: a 46 ms hitch with normal card waits and normal faults
+    /// could be either, and nothing said which).
+    FrameCpuUs,
 }
 
-const OURS: usize = K::GuardHandlerUs as usize + 1;
+const OURS: usize = K::FrameCpuUs as usize + 1;
 static COUNT: [AtomicU64; OURS] = [const { AtomicU64::new(0) }; OURS];
 
 /// What each column is called in the line: ours ([`K`]), then the ones read
@@ -75,6 +84,8 @@ const NAMES: [&str; COLUMNS] = [
     "µs reading while a mapping changed",
     "µs changing a mapping while reads ran",
     "µs in guard faults",
+    "µs waiting for the card on the frame thread",
+    "µs of CPU on the frame thread",
     // (Read from elsewhere.)
     "pipelines made or loaded",
     "pipelines made on title threads",
@@ -242,7 +253,9 @@ fn stacks_asked() -> Option<&'static StacksAsked> {
     ASKED
         .get_or_init(|| {
             let num = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
-            let ms = num("LARP_HITCH_STACKS_MS").filter(|&ms| ms > 0)?.max(100);
+            // 20 rather than 100: a hitch that needs explaining is 40-70 ms, and the 100 ms floor
+            // meant no dump ever fired for one (2026-12-11).
+            let ms = num("LARP_HITCH_STACKS_MS").filter(|&ms| ms > 0)?.max(20);
             let max = num("LARP_HITCH_STACKS_MAX").map_or(6, |n| n.clamp(1, 50) as u32);
             let from_s = num("LARP_HITCH_STACKS_FROM").unwrap_or(60);
             tracing::info!(
@@ -315,8 +328,40 @@ fn watch_for_stacks(asked: &'static StacksAsked, first: std::time::Duration) {
     }
 }
 
+/// The presenting thread's own CPU time so far, in microseconds (`GetThreadTimes`, kernel and user):
+/// what it did, as against what it waited for.
+fn thread_cpu_us() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: plain thread times of the calling thread, into four live structs.
+    let done = unsafe { GetThreadTimes(GetCurrentThread(), &mut creation, &mut exit, &mut kernel, &mut user) };
+    if done == 0 {
+        return None;
+    }
+    let ticks = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | u64::from(f.dwLowDateTime);
+    Some((ticks(kernel) + ticks(user)) / 10)
+}
+
 /// A frame was presented `us` after the one before.
 pub(crate) fn frame(us: u32) {
+    crate::hoststall::mark_frame_thread();
+    thread_local! {
+        static LAST_CPU_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    if let Some(now_cpu) = thread_cpu_us() {
+        let delta = LAST_CPU_US.with(|last| {
+            let before = last.get();
+            last.set(now_cpu);
+            if before == 0 { 0 } else { now_cpu.saturating_sub(before) }
+        });
+        if delta > 0 {
+            add(K::FrameCpuUs, delta);
+        }
+    }
     present_for_stacks();
     let Some(at) = threshold() else { return };
     let ms = us as f32 / 1000.0;
@@ -403,5 +448,71 @@ mod tests {
         seen.dedup();
         assert_eq!(seen.len(), kinds.len());
         assert!(wait_counter(D::Idle).is_none() && wait_counter(D::Nothing).is_none());
+    }
+}
+
+#[cfg(test)]
+mod frame_thread_tests {
+    use super::*;
+
+    /// The column the aim-hitch hunt depends on: a noted card wait on the presenting thread must
+    /// land in `WaitCardFrameUs`, and a wait elsewhere must not. Checked here because a whole run
+    /// was wasted on a column that could not count (`hoststall::frame_thread` was a stub).
+    #[test]
+    fn a_card_wait_on_the_frame_thread_is_counted_in_its_own_column() {
+        let before = COUNT[K::WaitCardFrameUs as usize].load(Relaxed);
+        let general_before = COUNT[K::WaitCardUs as usize].load(Relaxed);
+
+        drop(crate::stall::note_with_for_test(K::WaitCardUs, true));
+        let after = COUNT[K::WaitCardFrameUs as usize].load(Relaxed);
+        assert!(after > before, "a frame-thread card wait must add to its own column");
+
+        drop(crate::stall::note_with_for_test(K::WaitCardUs, false));
+        assert_eq!(
+            COUNT[K::WaitCardFrameUs as usize].load(Relaxed),
+            after,
+            "a wait on another thread must not add to the frame-thread column"
+        );
+        assert!(COUNT[K::WaitCardUs as usize].load(Relaxed) > general_before, "and both add to the all-threads column");
+    }
+
+    /// The line prints a column by its `NAMES` entry: the new one must be there and say what it is.
+    #[test]
+    fn the_frame_thread_column_has_a_name() {
+        assert_eq!(NAMES.len(), COLUMNS);
+        let name = NAMES[K::WaitCardFrameUs as usize];
+        assert!(name.contains("card") && name.contains("frame thread"), "got {name:?}");
+    }
+}
+
+#[cfg(test)]
+mod frame_thread_flag_tests {
+    /// The mark [`frame`] puts on the presenting thread, which [`stall::doing`] reads to choose the
+    /// column.
+    #[test]
+    fn the_frame_thread_mark_is_per_thread() {
+        crate::hoststall::mark_frame_thread();
+        assert!(crate::hoststall::frame_thread(), "the presenting thread is marked");
+        std::thread::spawn(|| {
+            assert!(!crate::hoststall::frame_thread(), "the mark must not leak to another thread");
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod frame_cpu_tests {
+    /// `thread_cpu_us` must return the thread's CPU and must grow while it runs: the column that
+    /// tells a working frame from a waiting one depends on it.
+    #[test]
+    fn thread_cpu_grows_with_work() {
+        let before = super::thread_cpu_us().expect("thread times are available");
+        let mut x = 0u64;
+        for i in 0..20_000_000u64 {
+            x = x.wrapping_add(i ^ (i >> 3));
+        }
+        let after = super::thread_cpu_us().expect("thread times are available");
+        assert!(after > before, "cpu did not grow: {before} -> {after} (x {x})");
     }
 }

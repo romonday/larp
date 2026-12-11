@@ -14,6 +14,7 @@ mod heap_events;
 mod weather;
 mod hooks;
 mod host_name;
+mod paging;
 mod hud_virtual;
 mod inspect;
 mod mips;

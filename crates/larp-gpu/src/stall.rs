@@ -157,6 +157,9 @@ pub(crate) struct Noted {
     zone: larp_tracy::Zone,
     /// With the hitch line on (`LARP_HITCH_MS`): its counter of this wait and when it began.
     timed: Option<(crate::hitch::K, std::time::Instant)>,
+    /// A card wait on the thread that begins frames: counted apart from the relay's, whose waits
+    /// are the GPU being busy rather than a frame held up.
+    frame_card: bool,
 }
 
 /// The profiler's zone of `what`.
@@ -184,7 +187,17 @@ fn zone(what: Doing) -> larp_tracy::Zone {
 impl Drop for Noted {
     fn drop(&mut self) {
         if let Some((k, since)) = self.timed {
-            crate::hitch::add(k, since.elapsed().as_micros() as u64);
+            let us = since.elapsed().as_micros() as u64;
+            crate::hitch::add(k, us);
+            if self.frame_card {
+                crate::hitch::add(crate::hitch::K::WaitCardFrameUs, us);
+                // Proof, in the log, that this column counts at all: it was zero for a whole run
+                // because `hoststall::frame_thread()` was a stub returning false.
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(us, "hitch: a card wait on the frame thread is counted apart from the relay's")
+                });
+            }
         }
         if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
             s.what.store(what, Relaxed);
@@ -198,14 +211,29 @@ impl Drop for Noted {
 /// what this returns is dropped: plain stores into the thread's own cache
 /// line, the time from [`COARSE`].
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
+    // Once per thread: which threads take waits on the card. The presenting thread never does
+    // (2026-12-11: a column counted no wait for a whole run), and the thread's name says which
+    // path it is.
+    if matches!(what, Doing::CardWait) {
+        thread_local! {
+            static SAID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if !SAID.with(|said| said.replace(true)) {
+            tracing::info!(
+                thread = std::thread::current().name().unwrap_or("?"),
+                "card wait: this thread takes waits on the card"
+            );
+        }
+    }
     let zone = zone(what);
     let timed = if crate::hitch::on() {
         crate::hitch::wait_counter(what).map(|k| (k, std::time::Instant::now()))
     } else {
         None
     };
+    let frame_card = timed.is_some() && matches!(what, Doing::CardWait) && crate::hoststall::frame_thread();
     let Some(s) = slot() else {
-        return Noted { before: None, zone, timed };
+        return Noted { before: None, zone, timed, frame_card };
     };
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
@@ -213,7 +241,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
-    Noted { before: Some(before), zone, timed }
+    Noted { before: Some(before), zone, timed, frame_card }
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
@@ -489,4 +517,12 @@ extern "C" fn at_crt_exit() {
 pub fn our_wait_open() -> bool {
     let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
     SLOT[..taken].iter().any(|s| !matches!(Doing::from(s.what.load(Relaxed)), Doing::Nothing | Doing::Idle))
+}
+
+
+/// The [`Noted`] that [`doing`] builds for counter `k`, with the frame-thread flag as given, and
+/// without the slot bookkeeping: what a unit test needs to check the counters a wait adds to.
+#[cfg(test)]
+pub(crate) fn note_with_for_test(k: crate::hitch::K, frame_card: bool) -> Noted {
+    Noted { before: None, zone: larp_tracy::Zone::off(), timed: Some((k, std::time::Instant::now())), frame_card }
 }

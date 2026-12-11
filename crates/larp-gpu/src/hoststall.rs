@@ -1,4 +1,4 @@
-﻿//! `LARP_HOST_STALL=report`: host calls that make heaps and placed buffers
+//! `LARP_HOST_STALL=report`: host calls that make heaps and placed buffers
 //! timed; each of 20 ms or more said at once (at most 200 a run), and a
 //! summary at exit.
 //!
@@ -49,11 +49,21 @@ pub(crate) fn begin(kind: Kind, size: u64) -> Option<Timed> {
     on().then(|| Timed { kind, size, began: Instant::now() })
 }
 
-/// Whether the calling thread records, renders or submits the title's
-/// frames. (Not known in this slim port: the callers' frame-thread column
-/// counts under "other".)
+thread_local! {
+    /// Set on the thread that presented: the one that records and submits the title's frames.
+    static FRAME_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as the one that presents the title's frames (`hitch::frame`).
+pub(crate) fn mark_frame_thread() {
+    FRAME_THREAD.with(|f| f.set(true));
+}
+
+/// Whether the calling thread presents the title's frames. A card wait here is the one that can
+/// stretch a frame; the relay's waits are the GPU being busy. (This was a stub returning false, so
+/// the frame-thread column never counted anything.)
 pub(crate) fn frame_thread() -> bool {
-    false
+    FRAME_THREAD.with(|f| f.get())
 }
 
 impl Drop for Timed {
