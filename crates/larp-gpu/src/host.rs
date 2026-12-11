@@ -1538,11 +1538,68 @@ pub(crate) fn removal_context() -> String {
     text
 }
 
+/// The flights a landing in progress holds: the relay has drained them from [`LINE`]
+/// (`settling` is set), so a card wait that hits its bound inside `relay_land` leaves the line
+/// dump empty and names nothing. Their numbers, queues and fences, and what each of their lists
+/// last noted, are kept here from the drain until the landing ends.
+static IN_HAND: Mutex<Vec<(u64, usize, u64, Vec<(usize, usize, String)>)>> = Mutex::new(Vec::new());
+
+fn note_in_hand(flights: &[&Flight]) {
+    let mut hand = IN_HAND.lock().unwrap_or_else(|e| e.into_inner());
+    hand.clear();
+    for f in flights {
+        let mut lists = Vec::new();
+        for (k, &n) in f.order.iter().enumerate() {
+            let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
+            let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
+            let last = notes
+                .last()
+                .map(|(what, _)| what.chars().take(300).collect::<String>())
+                .unwrap_or_default();
+            lists.push((k, notes.len(), last));
+        }
+        hand.push((f.number, f.queue, f.fence, lists));
+    }
+}
+
+fn clear_in_hand() {
+    IN_HAND.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// [`log_removal_context`] for a landing in progress: what the relay holds, when the line itself
+/// is empty.
+fn say_in_hand() {
+    let hand = IN_HAND.lock().unwrap_or_else(|e| e.into_inner());
+    if hand.is_empty() {
+        return;
+    }
+    tracing::error!(
+        "in the landing at the removal: {} flights held by the relay, oldest first",
+        hand.len()
+    );
+    for (number, queue, fence, lists) in hand.iter() {
+        tracing::error!(
+            "in the landing at the removal, submission {number} ({} queue, fence {fence}): {} lists",
+            crate::queues::name(*queue),
+            lists.len()
+        );
+        for (k, noted, last) in lists {
+            if last.is_empty() {
+                tracing::error!("in the landing at the removal, submission {number}, list {k}: no commands noted");
+            } else {
+                tracing::error!(
+                    "in the landing at the removal, submission {number}, list {k}: {noted} commands noted, last: {last}"
+                );
+            }
+        }
+    }
+}
+
 /// Says [`removal_context`] in the log, once: called by whoever finds the
-/// host device removed. Then the flights still in the line, with their
-/// lists' pipelines (those the relay took out of it to land are said
-/// where it finds the removal, [`Host::relay_land`]); not waited for if
-/// another thread holds the line.
+/// host device removed. Then the flights still in the line, with what each
+/// list noted last; those the relay took out of it to land are said from
+/// [`IN_HAND`], where [`say_in_hand`] reads them. Not waited for if another
+/// thread holds the line.
 pub(crate) fn log_removal_context() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if SAID.swap(true, Ordering::Relaxed) {
@@ -1603,6 +1660,9 @@ pub(crate) fn log_removal_context() {
                 }
             }
         }
+    }
+    if line.line.is_empty() {
+        say_in_hand();
     }
 }
 
@@ -10286,6 +10346,9 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
+                // Their names, before anything below can wait for the card: a bound reached in
+                // `relay_card_back` finds the line empty and these the only record of the work.
+                note_in_hand(&flights);
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                     // A removed device's fences read as reached (vkd3d-proton
@@ -10331,6 +10394,7 @@ impl Host {
                 COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
                 RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
+                clear_in_hand();
             }
         }
         // In the order given: what tells the title the card is done.
