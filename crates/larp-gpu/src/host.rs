@@ -9054,7 +9054,10 @@ impl Host {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
-        let budget = mips_send_budget();
+        // A drain this large is a world load or a fast travel, not the burst a player's movement
+        // makes: pacing it holds the world untextured for seconds (a 2 ms budget left everything
+        // white for ~5 s at load, 2026-12-11), so it stays uncapped.
+        let budget = mips_send_budget().filter(|_| ops.len() <= mips_big_burst());
         let started = std::time::Instant::now();
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -19440,6 +19443,21 @@ fn mips_send_budget() -> Option<std::time::Duration> {
             "mips: per-submission drain budget (LARP_MIPS_BUDGET_MS; 0/off disables)"
         );
         budget
+    })
+}
+
+/// Above this many mips queued for one submission, the drain is not paced: that many at once is a
+/// world load or a fast travel, and pacing it leaves the world untextured (`LARP_MIPS_BURST`,
+/// default 256; a movement burst is tens).
+fn mips_big_burst() -> usize {
+    static BURST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BURST.get_or_init(|| {
+        let burst = std::env::var("LARP_MIPS_BURST")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(256);
+        tracing::info!(burst, "mips: a drain above this many is a load, not paced by LARP_MIPS_BUDGET_MS");
+        burst
     })
 }
 
