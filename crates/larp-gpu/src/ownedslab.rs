@@ -348,15 +348,3 @@ mod tests {
     }
 }
 
-/// `LARP_OWNED_SLAB`: on unless `0` or `off` (read once).
-fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_OWNED_SLAB")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        if !on {
-            tracing::info!("owned copies: each committed on its own, no shared heaps (LARP_OWNED_SLAB=0)");
-        }
-        on
-    })
-}
