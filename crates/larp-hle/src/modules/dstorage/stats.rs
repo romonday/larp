@@ -47,13 +47,19 @@ pub(super) use off::*;
 mod off {
     use super::{Phase, Served};
 
-    /// When a request or status entry was submitted (nothing kept).
+    /// When a request or status entry was submitted: kept even in a release build, where a request
+    /// that queues for long says so (the slow-request report is not behind `diagnostics`).
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
+    pub(crate) struct Stamp(std::time::Instant);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp
+            Stamp(std::time::Instant::now())
+        }
+
+        /// The time since it was taken.
+        pub(crate) fn waited(self) -> std::time::Duration {
+            self.0.elapsed()
         }
     }
 
@@ -65,6 +71,43 @@ mod off {
     pub(crate) fn status_written(_: Stamp) {}
     pub(crate) fn depth(_: usize) {}
     pub(crate) fn refused() {}
+
+    /// Requests since the last report and how many of them queued or ran for 20 ms or more, with
+    /// the longest of each: a line every five seconds covers a whole run, where a line per request
+    /// was spent in one second of the load (2026-12-11).
+    static REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SLOW_QUEUED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static RAN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// One request: how long it queued before a worker took it, and how long the worker ran it.
+    pub(crate) fn request(waited: std::time::Duration, ran: std::time::Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        REQUESTS.fetch_add(1, Relaxed);
+        RAN_US.fetch_max(ran.as_micros() as u64, Relaxed);
+        if waited.as_millis() >= 20 || ran.as_millis() >= 20 {
+            SLOW.fetch_add(1, Relaxed);
+            SLOW_QUEUED_US.fetch_max(waited.as_micros() as u64, Relaxed);
+        }
+    }
+
+    /// The five-second line: how many requests there were and how many were slow.
+    pub(crate) fn report() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let requests = REQUESTS.swap(0, Relaxed);
+        let slow = SLOW.swap(0, Relaxed);
+        let queued = SLOW_QUEUED_US.swap(0, Relaxed) / 1000;
+        let ran = RAN_US.swap(0, Relaxed) / 1000;
+        if requests > 0 {
+            tracing::info!(
+                requests,
+                over_20ms = slow,
+                longest_queue_ms = queued,
+                longest_run_ms = ran,
+                "dstorage: requests in the last report (a slow one queues or runs 20 ms or more)"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -84,6 +127,11 @@ mod on {
     impl Stamp {
         pub(crate) fn now() -> Stamp {
             Stamp(Instant::now())
+        }
+
+        /// The time since it was taken.
+        pub(crate) fn waited(self) -> std::time::Duration {
+            self.0.elapsed()
         }
     }
 
@@ -202,6 +250,10 @@ mod on {
     pub(crate) fn refused() {
         REFUSED.fetch_add(1, Relaxed);
     }
+
+    /// One request's queue and run times: this build's report counts each phase already
+    /// ([`timed`]), so nothing more is kept here.
+    pub(crate) fn request(_waited: std::time::Duration, _ran: std::time::Duration) {}
 
     fn take(a: &AtomicU64) -> u64 {
         a.swap(0, Relaxed)

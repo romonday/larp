@@ -911,8 +911,18 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// draws of work the title carries from frame to frame stayed wrong: [`waits_for_all`]).
 /// Ported from wizard369op/wizardslop (LARPSLOP 0.4.1).
 fn skips(p: &Pending) -> bool {
-    let Some(cap) = skip_cap() else { return false };
-    if p.lasting() || holding_input() || waiting() > SKIP_QUEUED {
+    // `LARP_COMPUTE_SKIP_MS`: a compute dispatch whose pipeline is not made yet is dropped for the
+    // same window a draw is. Compute is `lasting` (its loss changes data, not just pixels), so it
+    // always waited before: a first dispatch whose pipeline takes 40-50 ms to compile held the whole
+    // frame (the overlay's "Shaders"), which is the aim hitch of 2026-12-11. Off unless set.
+    let cap = if p.computes() {
+        let Some(cap) = compute_skip_cap() else { return false };
+        cap
+    } else {
+        let Some(cap) = skip_cap() else { return false };
+        cap
+    };
+    if (p.lasting() && !p.computes()) || holding_input() || waiting() > SKIP_QUEUED {
         return false;
     }
     let from = *p.skip_from.get_or_init(|| {
@@ -945,6 +955,22 @@ static SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// threads, and draws dropped while their pipeline was made ([`skips`]).
 pub(crate) fn hitch_counts() -> [u64; 3] {
     [made_so_far(), MADE_HERE.load(Ordering::Relaxed), SKIPPED.load(Ordering::Relaxed)]
+}
+
+/// `LARP_COMPUTE_SKIP_MS` ([`skips`]): the window in which a compute dispatch whose pipeline is
+/// still being made is dropped instead of waited for.
+fn compute_skip_cap() -> Option<Duration> {
+    static CAP: OnceLock<Option<Duration>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_wait_budget(std::env::var("LARP_COMPUTE_SKIP_MS").ok().as_deref());
+        if cap.is_some() {
+            tracing::info!(
+                "pipelines: in play, compute dispatches whose pipeline is still being made are dropped for that \
+                 window (LARP_COMPUTE_SKIP_MS)"
+            );
+        }
+        cap
+    })
 }
 
 /// `LARP_PIPELINE_SKIP_MS` ([`skips`]).

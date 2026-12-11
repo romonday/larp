@@ -1027,7 +1027,8 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::debug!(workers = started, priority, "dstorage: workers started");
-        #[cfg(feature = "diagnostics")]
+        // Not behind `diagnostics`: a release build says how many requests were slow every five
+        // seconds, which is what a frame's time can be matched against.
         larp_gpu::on_report(stats::report);
     });
     Some(scheduler)
@@ -1096,7 +1097,13 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
+        let waited = job.queued.waited();
+        let began = std::time::Instant::now();
         let result = execute(&job.request, job.into.as_ref());
+        // How long this request queued and how long it ran, into the report of every five seconds:
+        // a hitch's time can then be matched to the storage path without a line per request (which
+        // one second of the load spent).
+        stats::request(waited, began.elapsed());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
