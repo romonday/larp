@@ -885,6 +885,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     if skips(p) {
                         // `LARP_PIPELINE_SKIP_MS`: the draw is dropped while a worker makes
                         // the pipeline (queued ahead by `start` above).
+                    } else if p.computes() && compute_skip_cap().is_some() {
+                        // A compute dispatch while the queue is too long to skip, or the title is
+                        // held: wait a little, then let the dispatch go rather than stand until the
+                        // driver has loaded it (`LARP_COMPUTE_WAIT_MS`, 20 ms unless set).
+                        wait_budgeted(p, frame, compute_wait_budget());
+                        if p.made.get().is_none() {
+                            let _ = p.dropped_at.compare_exchange(
+                                u64::MAX,
+                                since_start_ms(),
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            );
+                        }
                     } else if waits_for_all() {
                         wait_for(p, frame);
                     } else {
@@ -955,6 +968,16 @@ static SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// threads, and draws dropped while their pipeline was made ([`skips`]).
 pub(crate) fn hitch_counts() -> [u64; 3] {
     [made_so_far(), MADE_HERE.load(Ordering::Relaxed), SKIPPED.load(Ordering::Relaxed)]
+}
+
+/// `LARP_COMPUTE_WAIT_MS` (20 unless set): the per-frame wait a compute dispatch gives a pipeline
+/// still being made, when it cannot be dropped outright ([`skips`]).
+fn compute_wait_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        parse_wait_budget(std::env::var("LARP_COMPUTE_WAIT_MS").ok().as_deref())
+            .unwrap_or(Duration::from_millis(20))
+    })
 }
 
 /// `LARP_COMPUTE_SKIP_MS` ([`skips`]): the window in which a compute dispatch whose pipeline is
@@ -2936,6 +2959,20 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                         p.make();
                     }
                     BUSY.fetch_sub(1, Ordering::Relaxed);
+                    // A pipeline the driver loads for this long is a stretch a frame may stand in
+                    // for it: said at once (at most 300 a run) with its key, so a hitch's time can be
+                    // matched to the make that ended with it (2026-12-11).
+                    if began.elapsed().as_millis() >= 20 {
+                        static SAID: AtomicU64 = AtomicU64::new(0);
+                        if SAID.fetch_add(1, Ordering::Relaxed) < 300 {
+                            tracing::info!(
+                                ms = began.elapsed().as_millis() as u64,
+                                key = %p.key,
+                                computes = p.computes(),
+                                "pipeline: one was made in 20 ms or more"
+                            );
+                        }
+                    }
                     // Raised by a waiter: only the worker sets itself back, at its
                     // next pipeline ([`after_made`]).
                     raised = after_made(lock, mark, raised);
