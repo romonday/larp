@@ -52,7 +52,7 @@ pub(crate) fn log(frames: f64) {
         })
         .collect();
     let [placed, given, lost, heaps, released] = crate::heaps::counts();
-    tracing::debug!(
+    let text = format!(
         "host objects made a frame: {:.1} ({:.2} MB) at {} places: {}; buffers placed in heaps of ours since the start: \
          {placed} ({given} given back, {lost} whose piece is lost), in {heaps} heaps ({released} released since the start)",
         all as f64 / frames,
@@ -60,4 +60,12 @@ pub(crate) fn log(frames: f64) {
         sites.len(),
         said.join(", ")
     );
+    // `LARP_MADE_SITES=1` says it in a release build too: what a hitch frame made, and where it was
+    // made, is the one thing a debug line cannot answer when the level is capped at info (the aim
+    // hitch of 2026-12-11 made 8,852 objects in a frame and the site was not knowable there).
+    if std::env::var_os("LARP_MADE_SITES").is_some() {
+        tracing::info!("{text}");
+    } else {
+        tracing::debug!("{text}");
+    }
 }
