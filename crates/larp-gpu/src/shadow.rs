@@ -2257,13 +2257,34 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>, committed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = if committed { host()?.uav_buffer(crate::hostmem::Pool::Copies, size)? } else { host()?.uav_buffer_copy(size)? };
+        let host = host()?;
+        // A copy that must start zeroed is placed with other copies in a heap made zeroed
+        // (`crate::ownedslab`), as `Shadow::owned_copy` places its own, where a heap may be made
+        // (larp #5400): a committed buffer for every new buffer of a burst is a kernel allocation
+        // on the recording thread, which the render thread waits for — the whole hitch when the
+        // title streams on an aim, the phone or the binoculars. A copy that need not start zeroed
+        // still shares `crate::copyslab`'s heap (`Host::uav_buffer_copy`).
+        let mut slab = None;
+        let buffer = if committed {
+            crate::ownedslab::place(size)
+                .and_then(|(heap, offset, placed)| {
+                    let buffer = host
+                        .uav_buffer_from(&heap, offset, size)
+                        .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                    slab = Some(placed);
+                    Some(buffer)
+                })
+                .or_else(|| host.uav_buffer(crate::hostmem::Pool::Copies, size))?
+        } else {
+            host.uav_buffer_copy(size)?
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
